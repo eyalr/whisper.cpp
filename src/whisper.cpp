@@ -28,6 +28,7 @@
 #define _USE_MATH_DEFINES
 #include <cmath>
 #include <climits>
+#include <complex>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -3119,6 +3120,62 @@ static void dft(const float* in, int N, float* out) {
     }
 }
 
+static void fft_radix_5(std::complex<float> (&x)[5]) {
+    constexpr float cos_1 =  0.3090169943749474f;
+    constexpr float cos_2 = -0.8090169943749474f;
+    constexpr float sin_1 =  0.9510565162951536f;
+    constexpr float sin_2 =  0.5877852522924731f;
+
+    const auto sum_1 = x[1] + x[4];
+    const auto sum_2 = x[2] + x[3];
+    const auto diff_1 = x[1] - x[4];
+    const auto diff_2 = x[2] - x[3];
+    const auto even_1 = x[0] + cos_1 * sum_1 + cos_2 * sum_2;
+    const auto even_2 = x[0] + cos_2 * sum_1 + cos_1 * sum_2;
+    const auto odd_1 = sin_1 * diff_1 + sin_2 * diff_2;
+    const auto odd_2 = sin_2 * diff_1 - sin_1 * diff_2;
+    const std::complex<float> rotated_1(odd_1.imag(), -odd_1.real());
+    const std::complex<float> rotated_2(odd_2.imag(), -odd_2.real());
+
+    x[0] += sum_1 + sum_2;
+    x[1] = even_1 + rotated_1;
+    x[2] = even_2 + rotated_2;
+    x[3] = even_2 - rotated_2;
+    x[4] = even_1 - rotated_1;
+}
+
+static void fft_25(const float * in, float * out) {
+    // First transform the five interleaved sequences.
+    std::complex<float> stage[5][5];
+    for (int a = 0; a < 5; ++a) {
+        std::complex<float> x[5];
+        for (int b = 0; b < 5; ++b) {
+            x[b] = in[a + 5 * b];
+        }
+        fft_radix_5(x);
+        for (int r = 0; r < 5; ++r) {
+            stage[r][a] = x[r];
+        }
+    }
+
+    // Apply the twiddles and transform each row into bins r + 5*s.
+    for (int r = 0; r < 5; ++r) {
+        for (int a = 0; a < 5; ++a) {
+            const int idx = r * a * (SIN_COS_N_COUNT / 25);
+            const float c = global_cache.cos_vals[idx];
+            const float s = global_cache.sin_vals[idx];
+            const auto x = stage[r][a];
+            stage[r][a] = { c * x.real() + s * x.imag(), c * x.imag() - s * x.real() };
+        }
+        fft_radix_5(stage[r]);
+        for (int s = 0; s < 5; ++s) {
+            const int k = r + 5 * s;
+            out[2 * k + 0] = stage[r][s].real();
+            out[2 * k + 1] = stage[r][s].imag();
+        }
+    }
+}
+
 // Cooley-Tukey FFT
 // poor man's implementation - use something better
 // input is real-valued
@@ -3132,7 +3189,11 @@ static void fft(float* in, int N, float* out) {
 
     const int half_N = N / 2;
     if (N - half_N*2 == 1) {
-        dft(in, N, out);
+        if (N == 25) {
+            fft_25(in, out);
+        } else {
+            dft(in, N, out);
+        }
         return;
     }
 
