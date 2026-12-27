@@ -3121,57 +3121,70 @@ static void dft(const float* in, int N, float* out) {
 }
 
 static void fft_radix_5(std::complex<float> (&x)[5]) {
-    constexpr float cos_1 =  0.3090169943749474f;
-    constexpr float cos_2 = -0.8090169943749474f;
-    constexpr float sin_1 =  0.9510565162951536f;
-    constexpr float sin_2 =  0.5877852522924731f;
+    // A five-point DFT uses unit-circle rotations in steps of 360 / 5 = 72 degrees.
+    // The rotations at 216 and 288 degrees reuse these cosines with negated sines.
+    constexpr float cos_72  =  0.3090169943749474f;
+    constexpr float cos_144 = -0.8090169943749474f;
+    constexpr float sin_72  =  0.9510565162951536f;
+    constexpr float sin_144 =  0.5877852522924731f;
 
+    // Pair indices 1 and 4, and 2 and 3: cosine weights agree, sine weights oppose.
     const auto sum_1 = x[1] + x[4];
     const auto sum_2 = x[2] + x[3];
     const auto diff_1 = x[1] - x[4];
     const auto diff_2 = x[2] - x[3];
-    const auto even_1 = x[0] + cos_1 * sum_1 + cos_2 * sum_2;
-    const auto even_2 = x[0] + cos_2 * sum_1 + cos_1 * sum_2;
-    const auto odd_1 = sin_1 * diff_1 + sin_2 * diff_2;
-    const auto odd_2 = sin_2 * diff_1 - sin_1 * diff_2;
-    const std::complex<float> rotated_1(odd_1.imag(), -odd_1.real());
-    const std::complex<float> rotated_2(odd_2.imag(), -odd_2.real());
+
+    const auto cosine_1 = x[0] + cos_72 * sum_1 + cos_144 * sum_2;
+    const auto cosine_2 = x[0] + cos_144 * sum_1 + cos_72 * sum_2;
+    const auto sine_1 = sin_72 * diff_1 + sin_144 * diff_2;
+    const auto sine_2 = sin_144 * diff_1 - sin_72 * diff_2;
+
+    // Multiply the sine terms by -i for the forward FFT: (re, im) -> (im, -re).
+    const std::complex<float> rotated_1(sine_1.imag(), -sine_1.real());
+    const std::complex<float> rotated_2(sine_2.imag(), -sine_2.real());
 
     x[0] += sum_1 + sum_2;
-    x[1] = even_1 + rotated_1;
-    x[2] = even_2 + rotated_2;
-    x[3] = even_2 - rotated_2;
-    x[4] = even_1 - rotated_1;
+    x[1] = cosine_1 + rotated_1;
+    x[2] = cosine_2 + rotated_2;
+    x[3] = cosine_2 - rotated_2;
+    x[4] = cosine_1 - rotated_1;
 }
 
 static void fft_25(const float * in, float * out) {
-    // First transform the five interleaved sequences.
-    std::complex<float> stage[5][5];
-    for (int a = 0; a < 5; ++a) {
-        std::complex<float> x[5];
-        for (int b = 0; b < 5; ++b) {
-            x[b] = in[a + 5 * b];
+    constexpr int radix = 5;
+    // One 25-point phase step is 400 / 25 = 16 slots in Whisper's sine/cosine table.
+    constexpr int phase_step = SIN_COS_N_COUNT / (radix * radix);
+
+    // First pass: transform each interleaved lane (e.g., samples 0, 5, 10, 15, 20).
+    // Store each result by bin first so each row is contiguous for the second pass.
+    std::complex<float> stage[radix][radix];
+    for (int lane = 0; lane < radix; ++lane) {
+        std::complex<float> x[radix];
+        for (int sample = 0; sample < radix; ++sample) {
+            x[sample] = in[lane + radix * sample];
         }
         fft_radix_5(x);
-        for (int r = 0; r < 5; ++r) {
-            stage[r][a] = x[r];
+        for (int first_bin = 0; first_bin < radix; ++first_bin) {
+            stage[first_bin][lane] = x[first_bin];
         }
     }
 
-    // Apply the twiddles and transform each row into bins r + 5*s.
-    for (int r = 0; r < 5; ++r) {
-        for (int a = 0; a < 5; ++a) {
-            const int idx = r * a * (SIN_COS_N_COUNT / 25);
-            const float c = global_cache.cos_vals[idx];
-            const float s = global_cache.sin_vals[idx];
-            const auto x = stage[r][a];
-            stage[r][a] = { c * x.real() + s * x.imag(), c * x.imag() - s * x.real() };
+    // Second pass: apply the phase correction (twiddle) for each lane,
+    // then transform across lanes and place the results in frequency order.
+    for (int first_bin = 0; first_bin < radix; ++first_bin) {
+        auto & row = stage[first_bin];
+        for (int lane = 0; lane < radix; ++lane) {
+            const int phase_index = first_bin * lane * phase_step;
+            const float cosine = global_cache.cos_vals[phase_index];
+            const float sine = global_cache.sin_vals[phase_index];
+            const auto x = row[lane];
+            row[lane] = { cosine * x.real() + sine * x.imag(), cosine * x.imag() - sine * x.real() };
         }
-        fft_radix_5(stage[r]);
-        for (int s = 0; s < 5; ++s) {
-            const int k = r + 5 * s;
-            out[2 * k + 0] = stage[r][s].real();
-            out[2 * k + 1] = stage[r][s].imag();
+        fft_radix_5(row);
+        for (int second_bin = 0; second_bin < radix; ++second_bin) {
+            const int bin = first_bin + radix * second_bin;
+            out[2 * bin + 0] = row[second_bin].real();
+            out[2 * bin + 1] = row[second_bin].imag();
         }
     }
 }
@@ -3189,6 +3202,9 @@ static void fft(float* in, int N, float* out) {
 
     const int half_N = N / 2;
     if (N - half_N*2 == 1) {
+        // The 400-point mel FFT halves to 200, 100, 50, then 25, reaching 16 such leaves.
+        // Use 25 = 5 * 5 to replace the repeated quadratic DFT with two radix-5 passes.
+        // Other odd sizes still use the direct DFT.
         if (N == 25) {
             fft_25(in, out);
         } else {
