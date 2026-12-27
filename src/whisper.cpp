@@ -3244,13 +3244,51 @@ static void fft(float* in, int N, float* out) {
     }
 }
 
+struct mel_filter_range {
+    int begin;
+    int end;
+};
+
+static std::vector<mel_filter_range> mel_filter_ranges(const whisper_filters & filters) {
+    const int n_fft = filters.n_fft;
+    const int grouped_bins = n_fft - n_fft % 4;
+    std::vector<mel_filter_range> ranges;
+    ranges.reserve(filters.n_mel);
+    bool sparse = false;
+
+    for (int j = 0; j < filters.n_mel; ++j) {
+        const float * row = filters.data.data() + j * n_fft;
+        const auto is_zero_group = [row](int k) {
+            return row[k] == 0.0f && row[k + 1] == 0.0f &&
+                   row[k + 2] == 0.0f && row[k + 3] == 0.0f;
+        };
+        int begin = 0;
+        int end = grouped_bins;
+        // Keep the four-term groups aligned with the dense sum.
+        while (begin < end && is_zero_group(begin)) {
+            begin += 4;
+        }
+        while (end > begin && is_zero_group(end - 4)) {
+            end -= 4;
+        }
+        sparse |= begin != 0 || end != grouped_bins;
+        ranges.push_back({begin, end});
+    }
+    if (!sparse) {
+        ranges.clear();
+    }
+    return ranges;
+}
+
 static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const std::vector<float> & samples,
                                               int n_samples, int frame_size, int frame_step, int n_threads,
-                                              const whisper_filters & filters, whisper_mel & mel) {
+                                              const whisper_filters & filters, const std::vector<mel_filter_range> & ranges,
+                                              whisper_mel & mel) {
     std::vector<float> fft_in(frame_size * 2, 0.0);
     std::vector<float> fft_out(frame_size * 2 * 2 * 2);
 
-    int n_fft = filters.n_fft;
+    const int n_fft = filters.n_fft;
+    const int grouped_bins = n_fft - n_fft % 4;
     int i = ith;
 
     // make sure n_fft == 1 + (WHISPER_N_FFT / 2), bin_0 to bin_nyquist
@@ -3279,21 +3317,27 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
             fft_out[j] = (fft_out[2 * j + 0] * fft_out[2 * j + 0] + fft_out[2 * j + 1] * fft_out[2 * j + 1]);
         }
 
+        // Keep the dense sum for non-finite power, where multiplying by zero
+        // can affect the output.
+        const bool use_ranges = !ranges.empty() &&
+            std::all_of(fft_out.begin(), fft_out.begin() + n_fft,
+                        [](float power) { return std::isfinite(power); });
+
         // mel spectrogram
         for (int j = 0; j < mel.n_mel; j++) {
+            const float * row = filters.data.data() + j * n_fft;
+            const mel_filter_range range = use_ranges ? ranges[j] : mel_filter_range{0, grouped_bins};
             double sum = 0.0;
             // unroll loop (suggested by GH user @lunixbochs)
-            int k = 0;
-            for (k = 0; k < n_fft - 3; k += 4) {
-                sum +=
-                        fft_out[k + 0] * filters.data[j * n_fft + k + 0] +
-                        fft_out[k + 1] * filters.data[j * n_fft + k + 1] +
-                        fft_out[k + 2] * filters.data[j * n_fft + k + 2] +
-                        fft_out[k + 3] * filters.data[j * n_fft + k + 3];
+            for (int k = range.begin; k < range.end; k += 4) {
+                sum += fft_out[k + 0] * row[k + 0] +
+                       fft_out[k + 1] * row[k + 1] +
+                       fft_out[k + 2] * row[k + 2] +
+                       fft_out[k + 3] * row[k + 3];
             }
             // handle n_fft remainder
-            for (; k < n_fft; k++) {
-                sum += fft_out[k] * filters.data[j * n_fft + k];
+            for (int k = grouped_bins; k < n_fft; k++) {
+                sum += fft_out[k] * row[k];
             }
             sum = log10(std::max(sum, 1e-10));
             mel.data[j * mel.n_len + i] = sum;
@@ -3356,16 +3400,17 @@ static bool log_mel_spectrogram(
     mel.data.resize(mel.n_mel * mel.n_len);
 
     {
+        const auto ranges = mel_filter_ranges(filters);
         std::vector<std::thread> workers(n_threads - 1);
         for (int iw = 0; iw < n_threads - 1; ++iw) {
             workers[iw] = std::thread(
                     log_mel_spectrogram_worker_thread, iw + 1, hann, std::cref(samples_padded),
                     n_samples + stage_2_pad, frame_size, frame_step, n_threads,
-                    std::cref(filters), std::ref(mel));
+                    std::cref(filters), std::cref(ranges), std::ref(mel));
         }
 
         // main thread
-        log_mel_spectrogram_worker_thread(0, hann, samples_padded, n_samples + stage_2_pad, frame_size, frame_step, n_threads, filters, mel);
+        log_mel_spectrogram_worker_thread(0, hann, samples_padded, n_samples + stage_2_pad, frame_size, frame_step, n_threads, filters, ranges, mel);
 
         for (int iw = 0; iw < n_threads - 1; ++iw) {
             workers[iw].join();
